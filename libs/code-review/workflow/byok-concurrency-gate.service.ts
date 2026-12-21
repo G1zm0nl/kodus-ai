@@ -113,7 +113,7 @@ export class ByokConcurrencyGateService {
         if (deferredCount > ByokConcurrencyGateService.MAX_DEFERRALS) {
             this.logger.error({
                 message:
-                    '[BYOK-CONCURRENCY-GATE] max deferrals exceeded — forcing acquisition, then giving up if it fails',
+                    '[BYOK-CONCURRENCY-GATE] max deferrals exceeded — giving up',
                 context: ByokConcurrencyGateService.name,
                 metadata: {
                     jobId: job.id,
@@ -123,29 +123,25 @@ export class ByokConcurrencyGateService {
                 },
             });
 
-            const lock = await this.distributedLockService.acquire(
-                `${scopeKey}:slot:0`,
-                { ttl: 30_000 },
-            );
-
-            if (lock) {
-                return { kind: 'acquired', lock };
-            }
-
-            // Deferring again here made MAX_DEFERRALS a label rather than a
-            // limit: the forced acquisition targets `slot:0`, so when that
-            // slot is the one that leaked, this branch could never succeed
-            // and the job came straight back to it. Production showed
-            // `deferredCount` at 452 against a cap of 10, across 315 jobs
-            // and 4 organizations -- 1416 error lines in 24h from one
-            // service, and four customers whose reviews never ran and who
-            // were never told.
+            // This branch used to force-acquire `slot:0` with a 30 s TTL
+            // when no slot came free. The TTL auto-released the lock while
+            // the review (6-40 min) was still running: the next job entered
+            // on the freed slot and two reviews ran concurrently — the
+            // limit the gate exists to enforce, defeated by the gate's own
+            // exhaustion path (#2234). A TTL bought no crash-safety: a
+            // session advisory lock releases when its session dies and a
+            // lease expires on its own, so the only thing the TTL ever did
+            // was leak the slot. Give up instead, and let the caller answer
+            // the person who asked.
             //
-            // A cap that does not stop anything is worse than no cap: it
-            // spends the retry budget forever and reports the fact at
-            // `error` on every turn, which trains everyone to ignore the
-            // log. Give up instead, and let the caller answer the person
-            // who asked.
+            // Deferring again here made MAX_DEFERRALS a label rather than a
+            // limit: production showed `deferredCount` at 452 against a cap
+            // of 10, across 315 jobs and 4 organizations -- 1416 error lines
+            // in 24h from one service, and four customers whose reviews never
+            // ran and who were never told. A cap that does not stop anything
+            // is worse than no cap: it spends the retry budget forever and
+            // reports the fact at `error` on every turn, which trains
+            // everyone to ignore the log.
             return { kind: 'exhausted', deferredCount };
         }
 
@@ -389,13 +385,20 @@ export class ByokConcurrencyGateService {
             .digest('hex')
             .slice(0, 16);
 
+        // Account-scoped, not model-scoped: the same provider account reached
+        // through a different alias/model must contend on ONE slot set. The
+        // per-call limiter states its own intent — limits are "account-wide
+        // rather than call-type-specific" (byok-limiter.ts) — and a per-model
+        // slot key let a repo override or a heavy-mode alias bypass the gate
+        // entirely by resolving to a different model (#2234). The resolved
+        // slot still supplies the limit (maxConcurrentRequests); only the
+        // identity of the slot set drops the model.
         return [
             'byok-concurrency',
             job.organizationAndTeamData?.organizationId || 'global',
             slotConfig.provider,
             accountFingerprint,
             slotConfig.baseURL || '',
-            slotConfig.model || '',
         ].join('::');
     }
 
