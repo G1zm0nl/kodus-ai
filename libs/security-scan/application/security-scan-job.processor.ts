@@ -185,8 +185,13 @@ export class SecurityScanJobProcessor implements IJobProcessorService {
         if (admission.kind === 'exhausted') {
             // No BYOK slot ever came free: end the scan visibly instead of
             // leaving it QUEUED with no job that will ever run it. Only a
-            // QUEUED, unowned scan is ended — a slice another job runs keeps
-            // its record.
+            // scan this job holds — a redelivery that claimed it before, or
+            // one no job holds any more — is ended: a slice another job runs
+            // keeps its record. QUEUED and RUNNING both: a RUNNING scan whose
+            // owning job gave up here would otherwise stay RUNNING with no
+            // job left to continue it. `ownedBy` is what makes `orUnowned`
+            // apply (the guard reads it only inside the ownership branch),
+            // so the guard is not just QUEUED.
             const error = new Error(
                 `No BYOK concurrency slot became available after ${admission.deferredCount} attempts. ` +
                     `The security scan never ran.`,
@@ -202,7 +207,11 @@ export class SecurityScanJobProcessor implements IJobProcessorService {
                     },
                     undefined,
                     {
-                        statuses: [SecurityScanStatus.QUEUED],
+                        statuses: [
+                            SecurityScanStatus.QUEUED,
+                            SecurityScanStatus.RUNNING,
+                        ],
+                        ownedBy: jobId,
                         orUnowned: true,
                     },
                 )

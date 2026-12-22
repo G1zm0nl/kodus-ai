@@ -2048,13 +2048,24 @@ describe('the reserve for folding duplicates at the end of a scan', () => {
 
             await processor.process('job-1');
 
+            // The guard ends the scan only when this job holds it or no job
+            // holds it: `ownedBy` is what makes `orUnowned` apply, and
+            // RUNNING is included so a scan this job's redelivery claimed
+            // before — and now gives up on — does not stay RUNNING forever.
             expect(scans.update).toHaveBeenCalledWith(
                 'scan-1',
                 expect.objectContaining({
                     status: SecurityScanStatus.FAILED,
                 }),
                 undefined,
-                { statuses: [SecurityScanStatus.QUEUED], orUnowned: true },
+                {
+                    statuses: [
+                        SecurityScanStatus.QUEUED,
+                        SecurityScanStatus.RUNNING,
+                    ],
+                    ownedBy: 'job-1',
+                    orUnowned: true,
+                },
             );
             expect(jobRepository.update).toHaveBeenCalledWith(
                 'job-1',

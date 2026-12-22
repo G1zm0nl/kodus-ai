@@ -2,9 +2,10 @@ import { createLogger } from '@libs/core/log/logger';
 import { Inject, Injectable } from '@nestjs/common';
 import { createHash } from 'crypto';
 
-import { LLM_TASK } from '@libs/llm/byok-config';
+import { LLM_TASK, isByokConfig } from '@libs/llm/byok-config';
 import type { BYOKConfig, NormalizedModel } from '@libs/llm/byok-config';
 import { resolveTaskSlot } from '@libs/llm/resolve-task-model';
+import { resolveModelSlot } from '@libs/llm/resolve-model-slot';
 import { overrideContext } from '@libs/llm/routing-strategy';
 import {
     isHeavyReview,
@@ -74,19 +75,19 @@ export class ByokConcurrencyGateService {
         | { kind: 'deferred'; delayMs: number; deferredCount: number }
         | { kind: 'exhausted'; deferredCount: number }
     > {
-        const slotConfig = await this.getLimitedMainConfig(job);
-        if (!slotConfig) {
+        const gated = await this.getLimitedMainConfig(job);
+        if (!gated) {
             return { kind: 'unlimited' };
         }
+        const { slot: slotConfig, accountLimit } = gated;
 
         const scopeKey = this.buildScopeKey(job, slotConfig);
-        const maxConcurrentRequests = slotConfig.maxConcurrentRequests!;
 
-        for (
-            let slotIndex = 0;
-            slotIndex < maxConcurrentRequests;
-            slotIndex++
-        ) {
+        // Sized by the ACCOUNT's limit, not the routed model's: the slot set
+        // is shared by every alias of the account, so a per-model size let a
+        // high-limit alias hold every slot and starve a low-limit one until
+        // its jobs exhausted the gate (accountWideLimit).
+        for (let slotIndex = 0; slotIndex < accountLimit; slotIndex++) {
             const lock = await this.distributedLockService.acquire(
                 `${scopeKey}:slot:${slotIndex}`,
             );
@@ -100,7 +101,7 @@ export class ByokConcurrencyGateService {
                         jobId: job.id,
                         scopeKey,
                         slotIndex,
-                        maxConcurrentRequests,
+                        accountLimit,
                     },
                 });
 
@@ -153,7 +154,7 @@ export class ByokConcurrencyGateService {
             metadata: {
                 jobId: job.id,
                 scopeKey,
-                maxConcurrentRequests,
+                accountLimit,
                 deferredCount,
                 delayMs,
             },
@@ -225,7 +226,7 @@ export class ByokConcurrencyGateService {
 
     private async getLimitedMainConfig(
         job: IWorkflowJob,
-    ): Promise<MainByokSlotConfig | null> {
+    ): Promise<{ slot: MainByokSlotConfig; accountLimit: number } | null> {
         const organizationAndTeamData = job.organizationAndTeamData;
         if (!organizationAndTeamData?.organizationId) {
             return null;
@@ -273,7 +274,13 @@ export class ByokConcurrencyGateService {
                 return null;
             }
 
-            return mainConfig;
+            return {
+                slot: mainConfig,
+                accountLimit: this.accountWideLimit(
+                    byokParameter?.configValue as BYOKConfig | null | undefined,
+                    mainConfig,
+                ),
+            };
         } catch (error) {
             this.logger.warn({
                 message:
@@ -374,32 +381,66 @@ export class ByokConcurrencyGateService {
         job: IWorkflowJob,
         slotConfig: MainByokSlotConfig,
     ): string {
-        const accountFingerprint = createHash('sha256')
-            .update(
-                [
-                    slotConfig.provider,
-                    slotConfig.apiKey,
-                    slotConfig.baseURL || '',
-                ].join('::'),
-            )
-            .digest('hex')
-            .slice(0, 16);
-
         // Account-scoped, not model-scoped: the same provider account reached
         // through a different alias/model must contend on ONE slot set. The
         // per-call limiter states its own intent — limits are "account-wide
         // rather than call-type-specific" (byok-limiter.ts) — and a per-model
         // slot key let a repo override or a heavy-mode alias bypass the gate
         // entirely by resolving to a different model (#2234). The resolved
-        // slot still supplies the limit (maxConcurrentRequests); only the
-        // identity of the slot set drops the model.
+        // slot supplies the account identity; neither the model nor its own
+        // limit sizes the shared set (accountWideLimit).
         return [
             'byok-concurrency',
             job.organizationAndTeamData?.organizationId || 'global',
             slotConfig.provider,
-            accountFingerprint,
+            this.accountFingerprint(slotConfig),
             slotConfig.baseURL || '',
         ].join('::');
+    }
+
+    /** The provider account's identity: provider + key ciphertext + baseURL —
+     *  the same tuple the scope key carries, hashed so the slot set's key
+     *  never shows the account's raw material. */
+    private accountFingerprint(slot: MainByokSlotConfig): string {
+        return createHash('sha256')
+            .update(
+                [slot.provider, slot.apiKey, slot.baseURL || ''].join('::'),
+            )
+            .digest('hex')
+            .slice(0, 16);
+    }
+
+    /**
+     * The size of the account's slot set: the maximum `maxConcurrentRequests`
+     * across every model that resolves to the SAME provider account as
+     * `slot` (same fingerprint). The slot set is shared by every alias of the
+     * account, so sizing it by the routed model alone let a high-limit alias
+     * occupy every slot while a low-limit alias's jobs deferred until they
+     * exhausted the gate and failed terminally. Each model's own limit is
+     * still enforced on its calls by the per-call limiter; this only sizes
+     * the shared admission set — its total is the account's largest configured
+     * limit, never more.
+     */
+    private accountWideLimit(
+        config: BYOKConfig | null | undefined,
+        slot: MainByokSlotConfig,
+    ): number {
+        let limit = slot.maxConcurrentRequests ?? 0;
+        if (!isByokConfig(config)) {
+            return limit;
+        }
+        const target = this.accountFingerprint(slot);
+        for (const model of config.models ?? []) {
+            const candidate = resolveModelSlot(config, model?.id);
+            if (!candidate || this.accountFingerprint(candidate) !== target) {
+                continue;
+            }
+            const candidateLimit = candidate.maxConcurrentRequests ?? 0;
+            if (candidateLimit > limit) {
+                limit = candidateLimit;
+            }
+        }
+        return limit;
     }
 
     private getDeferredCount(job: IWorkflowJob): number {

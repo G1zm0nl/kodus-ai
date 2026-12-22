@@ -394,9 +394,11 @@ describe('ByokConcurrencyGateService', () => {
     describe('the model a review is gated on', () => {
         // Two models with their own limits: m1 for Balanced, m2 for Heavy,
         // m3 a repository's own model. The scope key is account-scoped
-        // (#2234/F3), so the routed model is observable through how many
-        // slots the gate tries: every model carries its own limit, and with
-        // all slots busy the gate defers after exactly N attempts.
+        // (#2234/F3), so the routed model is observable through the slot set
+        // it contends on — and the slot set is sized by the ACCOUNT's limit
+        // (the maximum across its models), not the routed model's: m2 and m3
+        // share credential c2, so both probe c2's 2 slots (max of 1 and 2),
+        // while m1 alone on credential c1 probes its own 3.
         const twoModeConfig = (): any => ({
             version: 2,
             credentials: [
@@ -439,21 +441,24 @@ describe('ByokConcurrencyGateService', () => {
         const scopeKey = () =>
             String(distributedLockService.acquire.mock.calls[0][0]);
 
-        it('gates a --heavy review on the Heavy model (N=1 → one slot tried)', async () => {
+        it('gates a --heavy review on the Heavy model — its account\'s slot set, sized by the account max (2)', async () => {
             const result = await gate({ configs: {} }).tryEnter(githubJob('heavy'));
             expect(result.kind).toBe('deferred');
-            expect(slotAttempts()).toBe(1); // gpt-x, N=1
+            // gpt-x carries N=1, but it shares credential c2 with gpt-y
+            // (N=2): the shared slot set holds the account's max, so a
+            // gpt-y job holding both slots cannot starve gpt-x.
+            expect(slotAttempts()).toBe(2); // account c2 max = max(1, 2) = 2
         });
 
         it('gates on the Heavy model when the repository is set to Heavy, and --balanced back on Balanced', async () => {
             const config = { configs: {}, repositories: [{ id: '42', configs: { reviewMode: 'heavy' } }] };
 
             await gate(config).tryEnter(githubJob());
-            expect(slotAttempts()).toBe(1); // gpt-x, N=1
+            expect(slotAttempts()).toBe(2); // account c2 max = 2 (gpt-x, gpt-y)
 
             distributedLockService.acquire.mockClear();
             await gate(config).tryEnter(githubJob('balanced'));
-            expect(slotAttempts()).toBe(3); // claude-sonnet-4-5, N=3
+            expect(slotAttempts()).toBe(3); // claude-sonnet-4-5 alone on c1, N=3
         });
 
         it("gates on the repository's own model in both modes", async () => {
@@ -462,7 +467,7 @@ describe('ByokConcurrencyGateService', () => {
                 repositories: [{ id: '42', configs: { byokModelId: 'm3' } }],
             };
             await gate(config).tryEnter(githubJob());
-            expect(slotAttempts()).toBe(2); // gpt-y, N=2
+            expect(slotAttempts()).toBe(2); // gpt-y on c2: account max = 2
         });
 
         it('gates on the Balanced model when the code review config cannot be read', async () => {
@@ -499,6 +504,26 @@ describe('ByokConcurrencyGateService', () => {
             await gate(repoModel).tryEnter(githubJob()); // gpt-y via c2
             expect(scopeKey()).toBe(heavyKey);
             expect(scopeKey()).not.toContain('gpt-y');
+        });
+
+        // Kody review (PR #3): the slot set is the account's, so its size is
+        // the account's too. A low-limit alias (gpt-x, N=1) probes every
+        // slot of the shared set — a gpt-y job holding slot 0 can no longer
+        // starve it into terminal exhaustion.
+        it('sizes the shared slot set by the account max, so a low-limit alias is not starved', async () => {
+            distributedLockService.acquire
+                .mockResolvedValueOnce(null) // slot 0 busy (a gpt-y job holds it)
+                .mockResolvedValueOnce({ release: jest.fn() }); // slot 1 free
+
+            const result = await gate({ configs: {} }).tryEnter(
+                githubJob('heavy'),
+            ); // gpt-x, N=1
+
+            expect(result.kind).toBe('acquired');
+            expect(slotAttempts()).toBe(2); // probes both slots of c2's set
+            expect(
+                distributedLockService.acquire.mock.calls[1][0],
+            ).toMatch(/:slot:1$/);
         });
     });
 });

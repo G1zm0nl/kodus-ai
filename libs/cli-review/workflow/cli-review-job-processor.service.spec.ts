@@ -118,5 +118,22 @@ describe('CliReviewJobProcessorService', () => {
 
             expect(release).toHaveBeenCalledTimes(1);
         });
+
+        // The PROCESSING status update sits inside the try: a throw from it
+        // must still release the acquired slot. The lock carries no TTL, so
+        // a skipped release would leak the slot for the life of the process.
+        it('releases the slot when the PROCESSING status update throws', async () => {
+            const release = jest.fn(async () => undefined);
+            byokGate.tryEnter.mockResolvedValue({
+                kind: 'acquired',
+                lock: { release, isReleased: () => false },
+            });
+            jobRepository.update.mockRejectedValueOnce(new Error('db down'));
+
+            await expect(processor.process('job-1')).rejects.toThrow('db down');
+
+            expect(release).toHaveBeenCalledTimes(1);
+            expect(executeCliReviewUseCase.execute).not.toHaveBeenCalled();
+        });
     });
 });

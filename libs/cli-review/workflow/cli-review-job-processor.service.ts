@@ -103,12 +103,17 @@ export class CliReviewJobProcessorService implements IJobProcessorService {
         const acquiredLock: DistributedLock | undefined =
             admission.kind === 'acquired' ? admission.lock : undefined;
 
-        await this.jobRepository.update(jobId, {
-            status: JobStatus.PROCESSING,
-            startedAt: new Date(),
-        });
-
         try {
+            // Inside the try: the slot is acquired above, and a throw from
+            // this status update would skip the finally release. The lock
+            // carries no TTL, so nothing would reclaim the slot for the life
+            // of the process — the org would lose one concurrency slot
+            // permanently.
+            await this.jobRepository.update(jobId, {
+                status: JobStatus.PROCESSING,
+                startedAt: new Date(),
+            });
+
             const result = await raceWithAbortSignal(
                 this.executeCliReviewUseCase.execute({
                     organizationAndTeamData: payload.organizationAndTeamData,
